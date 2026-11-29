@@ -127,6 +127,16 @@ button:disabled {
   line-height: 1.4;
 }
 
+#zoomControls label {
+  display: flex;
+  justify-content: space-between;
+}
+
+#zoomInput {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
 .segmented button.active {
   border-color: var(--accent);
   background: #dff5f1;

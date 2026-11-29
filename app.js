@@ -35,6 +35,8 @@ const state = {
   showMargins: true,
   scale: 3,
   dragging: null,
+  pointers: new Map(),
+  pinch: null,
 };
 
 const els = {
@@ -49,6 +51,9 @@ const els = {
   refreshLocationBtn: document.getElementById("refreshLocationBtn"),
   locationStatus: document.getElementById("locationStatus"),
   selectedControls: document.getElementById("selectedControls"),
+  zoomControls: document.getElementById("zoomControls"),
+  zoomInput: document.getElementById("zoomInput"),
+  zoomValue: document.getElementById("zoomValue"),
   locationControls: document.getElementById("locationControls"),
   locationTextInput: document.getElementById("locationTextInput"),
   fitBtn: document.getElementById("fitBtn"),
@@ -105,6 +110,7 @@ function updateUi() {
   const item = selectedItem();
   const locationItem = selectedLocationItem();
   els.selectedControls.classList.toggle("hidden", !item);
+  els.zoomControls.classList.toggle("hidden", !item?.image);
   els.locationControls.classList.toggle("hidden", !locationItem);
   els.fitBtn.disabled = item?.type === "location";
   els.coverBtn.disabled = item?.type === "location";
@@ -112,6 +118,10 @@ function updateUi() {
   els.landscapeBtn.classList.toggle("active", state.orientation === "landscape");
   els.guideToggle.checked = state.showGuides;
   els.marginToggle.checked = state.showMargins;
+  if (item?.image) {
+    els.zoomInput.value = String(item.zoom || 1);
+    els.zoomValue.value = `${Math.round((item.zoom || 1) * 100)}%`;
+  }
   if (locationItem && els.locationTextInput.value !== locationItem.text) {
     els.locationTextInput.value = locationItem.text;
   }
@@ -241,7 +251,7 @@ function drawItem(targetCtx, item, scale, options = {}) {
   if (item.type === "location") {
     drawLocationItem(targetCtx, item, scale);
   } else if (item.image) {
-    drawImageInRect(targetCtx, item.image, x, y, w, h, item.fit || "cover");
+    drawImageInRect(targetCtx, item, scale);
   }
   if (!options.forExport && state.selectedId === item.id) {
     targetCtx.strokeStyle = "#0f766e";
@@ -342,37 +352,45 @@ function drawWrappedText(targetCtx, text, x, centerY, maxWidth, lineHeight, maxH
   });
 }
 
-function drawImageInRect(targetCtx, img, x, y, w, h, fit) {
-  const imageRatio = img.naturalWidth / img.naturalHeight;
-  const rectRatio = w / h;
-  let dw = w;
-  let dh = h;
-  let dx = x;
-  let dy = y;
-
-  if (fit === "contain") {
-    if (imageRatio > rectRatio) {
-      dh = w / imageRatio;
-      dy = y + (h - dh) / 2;
-    } else {
-      dw = h * imageRatio;
-      dx = x + (w - dw) / 2;
-    }
-    targetCtx.fillStyle = "#fff";
-    targetCtx.fillRect(x, y, w, h);
-  } else if (imageRatio > rectRatio) {
-    dw = h * imageRatio;
-    dx = x + (w - dw) / 2;
+function imageDimensions(item) {
+  const imageRatio = item.image.naturalWidth / item.image.naturalHeight;
+  const rectRatio = item.w / item.h;
+  let w = item.w;
+  let h = item.h;
+  if (((item.fit || "cover") === "contain") === (imageRatio > rectRatio)) {
+    h = w / imageRatio;
   } else {
-    dh = w / imageRatio;
-    dy = y + (h - dh) / 2;
+    w = h * imageRatio;
   }
+  return { w: w * (item.zoom || 1), h: h * (item.zoom || 1) };
+}
 
+function clampImageOffset(item) {
+  if (!item.image) return;
+  const dimensions = imageDimensions(item);
+  const maxX = Math.max(0, (dimensions.w - item.w) / 2);
+  const maxY = Math.max(0, (dimensions.h - item.h) / 2);
+  item.offsetX = clamp(item.offsetX || 0, -maxX, maxX);
+  item.offsetY = clamp(item.offsetY || 0, -maxY, maxY);
+}
+
+function drawImageInRect(targetCtx, item, scale) {
+  const x = item.x * scale;
+  const y = item.y * scale;
+  const w = item.w * scale;
+  const h = item.h * scale;
+  const dimensions = imageDimensions(item);
+  const dw = dimensions.w * scale;
+  const dh = dimensions.h * scale;
+  const dx = x + (w - dw) / 2 + (item.offsetX || 0) * scale;
+  const dy = y + (h - dh) / 2 + (item.offsetY || 0) * scale;
   targetCtx.save();
   targetCtx.beginPath();
   targetCtx.rect(x, y, w, h);
   targetCtx.clip();
-  targetCtx.drawImage(img, dx, dy, dw, dh);
+  targetCtx.fillStyle = "#fff";
+  targetCtx.fillRect(x, y, w, h);
+  targetCtx.drawImage(item.image, dx, dy, dw, dh);
   targetCtx.restore();
 }
 
@@ -619,6 +637,30 @@ function hitTest(point) {
 
 function onPointerDown(event) {
   const point = pointerPosition(event);
+  state.pointers.set(event.pointerId, point);
+  els.canvas.setPointerCapture(event.pointerId);
+  if (state.pointers.size === 2) {
+    const points = [...state.pointers.values()];
+    const first = hitTest(points[0])?.item;
+    const second = hitTest(points[1])?.item;
+    state.dragging = null;
+    if (first?.image && first.id === second?.id) {
+      state.selectedId = first.id;
+      const center = midpoint(points[0], points[1]);
+      state.pinch = {
+        id: first.id,
+        distance: Math.max(distance(points[0], points[1]), 0.1),
+        center,
+        zoom: first.zoom || 1,
+        offsetX: first.offsetX || 0,
+        offsetY: first.offsetY || 0,
+      };
+    }
+    draw();
+    return;
+  }
+  if (state.pointers.size > 2) return;
+
   const hit = hitTest(point);
   if (!hit) {
     state.selectedId = null;
@@ -629,42 +671,80 @@ function onPointerDown(event) {
 
   state.selectedId = hit.item.id;
   const editable = hit.item.type === "location" || state.template === "postcardFree";
-  state.dragging = editable
-    ? {
-        mode: hit.mode,
-        id: hit.item.id,
-        start: point,
-        item: { ...hit.item },
-      }
-    : null;
-  els.canvas.setPointerCapture(event.pointerId);
+  state.dragging = {
+    pointerId: event.pointerId,
+    mode: editable ? hit.mode : hit.item.image ? "pan-image" : null,
+    id: hit.item.id,
+    start: point,
+    item: { ...hit.item },
+  };
   draw();
 }
 
 function onPointerMove(event) {
-  if (!state.dragging) return;
+  if (!state.pointers.has(event.pointerId)) return;
+  const point = pointerPosition(event);
+  state.pointers.set(event.pointerId, point);
+  if (state.pinch && state.pointers.size === 2) {
+    const item = selectedItem();
+    if (!item || item.id !== state.pinch.id) return;
+    const points = [...state.pointers.values()];
+    const center = midpoint(points[0], points[1]);
+    item.zoom = clamp(
+      state.pinch.zoom * distance(points[0], points[1]) / state.pinch.distance,
+      1,
+      6,
+    );
+    const ratio = item.zoom / state.pinch.zoom;
+    const itemCenterX = item.x + item.w / 2;
+    const itemCenterY = item.y + item.h / 2;
+    item.offsetX = state.pinch.offsetX * ratio + center.x - state.pinch.center.x
+      + (state.pinch.center.x - itemCenterX) * (1 - ratio);
+    item.offsetY = state.pinch.offsetY * ratio + center.y - state.pinch.center.y
+      + (state.pinch.center.y - itemCenterY) * (1 - ratio);
+    clampImageOffset(item);
+    draw();
+    return;
+  }
+  if (!state.dragging || state.dragging.pointerId !== event.pointerId || state.pointers.size !== 1) return;
   const item = selectedItem();
   if (!item) return;
   const size = paperSize();
-  const point = pointerPosition(event);
   const dx = point.x - state.dragging.start.x;
   const dy = point.y - state.dragging.start.y;
 
-  if (state.dragging.mode === "move") {
+  if (state.dragging.mode === "pan-image") {
+    item.offsetX = (state.dragging.item.offsetX || 0) + dx;
+    item.offsetY = (state.dragging.item.offsetY || 0) + dy;
+    clampImageOffset(item);
+  } else if (state.dragging.mode === "move") {
     item.x = clamp(state.dragging.item.x + dx, 0, size.w - item.w);
     item.y = clamp(state.dragging.item.y + dy, 0, size.h - item.h);
-  } else {
+  } else if (state.dragging.mode === "resize") {
     item.w = clamp(state.dragging.item.w + dx, 8, size.w - item.x);
     item.h = clamp(state.dragging.item.h + dy, 8, size.h - item.y);
+    clampImageOffset(item);
   }
   draw();
 }
 
 function onPointerUp(event) {
-  state.dragging = null;
+  state.pointers.delete(event.pointerId);
+  if (state.pointers.size !== 2) state.pinch = null;
+  if (state.dragging?.pointerId === event.pointerId || state.pointers.size === 0) {
+    state.dragging = null;
+  }
   if (els.canvas.hasPointerCapture(event.pointerId)) {
     els.canvas.releasePointerCapture(event.pointerId);
   }
+}
+
+function midpoint(a, b) {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function distance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 function clamp(value, min, max) {
@@ -800,13 +880,31 @@ function bindEvents() {
 
   els.fitBtn.addEventListener("click", () => {
     const item = selectedItem();
-    if (item) item.fit = "contain";
+    if (item?.image) {
+      item.fit = "contain";
+      item.zoom = 1;
+      item.offsetX = 0;
+      item.offsetY = 0;
+    }
     draw();
   });
 
   els.coverBtn.addEventListener("click", () => {
     const item = selectedItem();
-    if (item) item.fit = "cover";
+    if (item?.image) {
+      item.fit = "cover";
+      item.zoom = 1;
+      item.offsetX = 0;
+      item.offsetY = 0;
+    }
+    draw();
+  });
+
+  els.zoomInput.addEventListener("input", () => {
+    const item = selectedItem();
+    if (!item?.image) return;
+    item.zoom = Number(els.zoomInput.value);
+    clampImageOffset(item);
     draw();
   });
 
